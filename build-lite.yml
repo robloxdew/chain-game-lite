@@ -1,0 +1,623 @@
+name: Build Lite (压缩版四端)
+
+# 从 robloxdew/chain-game 的 Release 里取 chain.zip，按“网页版那套压缩参数”重新导出：
+#   贴图有损 compress/mode=1 + lossy_quality（默认 0.5）、glTF 去切线/LOD/光照烘焙
+# 产出 Android APK / iOS IPA / Windows(x86_64,x86_32) / Linux(x86_64,arm64)，统一挂到本仓库 Release。
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "来源版本：chain-game 的 Release tag（取其中的 chain.zip）"
+        required: true
+        default: "v2.5.6"
+      release_tag:
+        description: "压缩版发布 tag（本仓库）"
+        required: true
+        default: "lite-v2.5.6"
+      lossy_quality:
+        description: "贴图有损质量 0~1，越小包越小"
+        required: true
+        default: "0.5"
+
+permissions:
+  contents: write
+
+env:
+  GODOT_VERSION: "4.7.2"
+  SOURCE_REPO: "robloxdew/chain-game"
+  SOURCE_TAG: ${{ inputs.source_tag }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  LITE_Q: ${{ inputs.lossy_quality }}
+
+jobs:
+  # ────────────────────────────── Android ──────────────────────────────
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载来源 chain.zip
+        run: |
+          curl -L --fail -o chain.zip "https://github.com/${SOURCE_REPO}/releases/download/${SOURCE_TAG}/chain.zip"
+          ls -lh chain.zip
+
+      - name: 解压并定位工程
+        run: |
+          unzip -q chain.zip -d game/
+          P=$(find game -name "project.godot" -exec dirname {} \; | head -n 1)
+          [ -n "$P" ] || { echo "❌ 找不到 project.godot"; exit 1; }
+          rm -rf "$P/.godot"
+          echo "PROJECT_DIR=$P" >> $GITHUB_ENV
+          echo "工程目录: $P"
+
+      - name: 压缩版处理（贴图有损 + 去切线/LOD/烘焙）
+        run: python3 "$GITHUB_WORKSPACE/tools/lite.py" "$PROJECT_DIR" "$LITE_Q"
+
+      - name: 写 Android 导出预设
+        run: |
+          cd "$PROJECT_DIR"
+          CFG="export_presets.cfg"
+          BUNDLE_ID=$(grep -E "application/package/unique_name=" "$CFG" | cut -d'"' -f2 | head -n 1)
+          [ -z "$BUNDLE_ID" ] && BUNDLE_ID="com.dewrb.game"
+          APP_NAME=$(grep -E "application/package/name=" "$CFG" | cut -d'"' -f2 | head -n 1)
+          [ -z "$APP_NAME" ] && APP_NAME="chain"
+
+          cat > "$CFG" << EOF
+          [runnable_presets]
+          Android="Android"
+
+          [preset.0]
+          name="Android"
+          platform="Android"
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path=""
+          patches=PackedStringArray()
+          patch_delta_encoding=false
+          patch_delta_compression_level_zstd=19
+          patch_delta_min_reduction=0.1
+          patch_delta_include_filters="*"
+          patch_delta_exclude_filters=""
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          seed=0
+          encrypt_pck=false
+          encrypt_directory=false
+          script_export_mode=2
+
+          [preset.0.options]
+          custom_template/debug=""
+          custom_template/release=""
+          architectures/armeabi-v7a=false
+          architectures/arm64-v8a=true
+          architectures/x86=false
+          architectures/x86_64=false
+          graphics/2d/rendering_method="gl_compatibility"
+          graphics/2d/rendering_method_mobile="gl_compatibility"
+          graphics/3d/rendering_method="forward_plus"
+          graphics/3d/rendering_method_mobile="gl_compatibility"
+          application/package/unique_name="$BUNDLE_ID"
+          application/package/name="$APP_NAME"
+          application/package/signed=true
+          application/package/app_category=2
+          application/package/retain_data_on_uninstall=false
+          application/package/exclude_from_recents=false
+          application/package/show_in_launcher=true
+          application/package/launch_intent=""
+          application/package/icon=""
+          application/package/icon_adaptive_foreground=""
+          application/package/icon_adaptive_background=""
+          application/package/icon_adaptive_background_color=""
+          version/code=1
+          version/name="1.0"
+          keystore/debug="$HOME/.android/debug.keystore"
+          keystore/debug_user="androiddebugkey"
+          keystore/debug_password="android"
+          keystore/release="$HOME/.android/debug.keystore"
+          keystore/release_user="androiddebugkey"
+          keystore/release_password="android"
+          android_build_mode=1
+          gradle_build/use_gradle_build=true
+          gradle_build/gradle_build_directory=""
+          gradle_build/compress_native_libraries=false
+          gradle_build/export_format=0
+          gradle_build/min_sdk="24"
+          gradle_build/target_sdk="36"
+          gradle_build/build_tools="36.0.0"
+          EOF
+          sed -i 's/^[[:space:]]*//' "$CFG"
+          grep -E "unique_name|signed|android_build_mode|target_sdk" "$CFG"
+
+      - name: 确保图标存在
+        run: |
+          cd "$PROJECT_DIR"
+          [ -f icon.png ] || python3 -c "from PIL import Image; Image.new('RGBA',(1024,1024),(30,144,255,255)).save('icon.png')"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装 Android SDK 36 + build-tools
+        run: |
+          SDK_ROOT=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$SDK_ROOT" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> $GITHUB_ENV
+          SDK_MGR=$(find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -1)
+          yes | "$SDK_MGR" --licenses >/dev/null 2>&1 || true
+          yes | "$SDK_MGR" "platforms;android-36" "build-tools;36.0.0" "platform-tools" >/dev/null 2>&1 || true
+          ls "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools" 2>/dev/null
+
+      - name: 生成 debug keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair -v -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" 2>&1 | tail -2
+          fi
+
+      - uses: chickensoft-games/setup-godot@v2
+        with:
+          version: ${{ env.GODOT_VERSION }}
+          use-dotnet: false
+
+      - name: 安装导出模板
+        run: |
+          TPL_DIR="$HOME/.local/share/godot/export_templates/${{ env.GODOT_VERSION }}.stable"
+          mkdir -p "$TPL_DIR"
+          cd "$TPL_DIR"
+          curl -L -O "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}-stable/Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz"
+          unzip -q Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz
+          mv templates/* .
+          rm -rf templates Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz
+          ls -la | grep -E "android|version"
+
+      - name: 安装 Android 构建模板
+        run: |
+          cd "$PROJECT_DIR"
+          mkdir -p android
+          printf "%s" "${{ env.GODOT_VERSION }}.stable" > android/.build_version
+          mkdir -p android/build
+          unzip -q -o "$HOME/.local/share/godot/export_templates/${{ env.GODOT_VERSION }}.stable/android_source.zip" -d android/build
+          touch android/build/.gdignore
+          ls android/build/ | head -10
+
+      - name: 导入并导出 APK
+        run: |
+          cd "$PROJECT_DIR"
+          mkdir -p build
+          godot --headless --path . --import
+          godot --headless --path . --export-release "Android" build/chain-lite.apk
+          test -f build/chain-lite.apk
+          ls -lh build/chain-lite.apk
+          echo "APK 大小: $(du -h build/chain-lite.apk | cut -f1)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lite-android-apk
+          path: ${{ env.PROJECT_DIR }}/build/chain-lite.apk
+          if-no-files-found: error
+
+  # ─────────────────────────────── iOS ───────────────────────────────
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 腾出磁盘
+        run: |
+          df -h
+          sudo rm -rf /Applications/Android\ Studio.app ~/Library/Android /opt/ghc /usr/local/share/boost || true
+          df -h
+
+      - name: 下载来源 chain.zip
+        run: |
+          curl -L --fail -o chain.zip "https://github.com/${SOURCE_REPO}/releases/download/${SOURCE_TAG}/chain.zip"
+
+      - name: 解压并定位工程
+        run: |
+          unzip -q chain.zip -d game/
+          P=$(find game -name "project.godot" -exec dirname {} \; | head -n 1)
+          [ -n "$P" ] || { echo "❌ 找不到 project.godot"; exit 1; }
+          rm -rf "$P/.godot"
+          echo "PROJECT_DIR=$P" >> $GITHUB_ENV
+          echo "工程目录: $P"
+
+      - name: 压缩版处理（贴图有损 + 去切线/LOD/烘焙）
+        run: python3 "$GITHUB_WORKSPACE/tools/lite.py" "$PROJECT_DIR" "$LITE_Q"
+
+      - name: 写 iOS 导出预设
+        run: |
+          cd "$PROJECT_DIR"
+          CFG="export_presets.cfg"
+          BUNDLE_ID=$(grep "application/bundle_identifier=" "$CFG" | cut -d'"' -f2 | head -n 1)
+          [ -z "$BUNDLE_ID" ] && BUNDLE_ID="com.dewrb.game"
+          cat > "$CFG" << EOF
+          [runnable_presets]
+          iOS="iOS"
+
+          [preset.0]
+          name="iOS"
+          platform="iOS"
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path=""
+          patches=PackedStringArray()
+          patch_delta_encoding=false
+          patch_delta_compression_level_zstd=19
+          patch_delta_min_reduction=0.1
+          patch_delta_include_filters="*"
+          patch_delta_exclude_filters=""
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          seed=0
+          encrypt_pck=false
+          encrypt_directory=false
+          script_export_mode=2
+
+          [preset.0.options]
+          custom_template/debug=""
+          custom_template/release=""
+          architectures/arm64=true
+          application/app_store_team_id="DEWRB12345"
+          application/export_method_debug=1
+          application/export_method_release=1
+          application/code_sign_identity_debug=""
+          application/code_sign_identity_release=""
+          application/provisioning_profile_specifier_debug=""
+          application/provisioning_profile_specifier_release=""
+          application/bundle_identifier="$BUNDLE_ID"
+          application/signature=""
+          application/short_version="1.0"
+          application/version="1.0"
+          application/additional_plist_content=""
+          application/icon_interpolation=4
+          application/export_project_only=true
+          application/min_ios_version="14.0"
+          icons/icon_1024x1024="res://icon.png"
+          EOF
+          sed -i '' 's/^[[:space:]]*//' "$CFG"
+          grep -E "bundle_identifier|export_project_only|icon_1024" "$CFG"
+
+      - name: 确保图标存在
+        run: |
+          cd "$PROJECT_DIR"
+          if [ ! -f icon.png ]; then
+            cp /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns icon.icns
+            sips -s format png icon.icns --out icon.png
+            sips -z 1024 1024 icon.png --out icon.png
+            rm -f icon.icns
+          fi
+
+      - uses: chickensoft-games/setup-godot@v2
+        with:
+          version: ${{ env.GODOT_VERSION }}
+          use-dotnet: false
+
+      - name: 安装导出模板
+        run: |
+          TPL_DIR="$HOME/Library/Application Support/Godot/export_templates/${{ env.GODOT_VERSION }}.stable"
+          mkdir -p "$TPL_DIR"
+          cd "$TPL_DIR"
+          curl -L -O "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}-stable/Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz"
+          unzip -q Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz
+          mv templates/* .
+          rm -rf templates Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz
+          [ -f "iOS.zip" ] && mv iOS.zip ios.zip || true
+          ls -la | grep -E "ios|version"
+
+      - name: 导入并导出 Xcode 工程
+        run: |
+          cd "$PROJECT_DIR"
+          mkdir -p build
+          godot --headless --path . --import
+          godot --headless --path . --export-release "iOS" build/ios_project.xcodeproj
+          test -d build/ios_project.xcodeproj
+
+      - name: 打包无签名 IPA
+        run: |
+          cd "$PROJECT_DIR"/build
+          SCHEME=$(xcodebuild -list -project ios_project.xcodeproj | grep -A1 "Schemes:" | tail -n1 | xargs)
+          [ -z "$SCHEME" ] && SCHEME="ios_project"
+          xcodebuild archive \
+            -project ios_project.xcodeproj \
+            -scheme "$SCHEME" \
+            -archivePath ios_project.xcarchive \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
+          mkdir -p Payload
+          find ios_project.xcarchive/Products -name "*.app" -exec cp -r {} Payload/ \;
+          zip -qr chain-lite.ipa Payload
+          rm -rf ios_project.xcarchive Payload
+          ls -lh chain-lite.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lite-ios-ipa
+          path: ${{ env.PROJECT_DIR }}/build/chain-lite.ipa
+          if-no-files-found: error
+
+  # ────────────────────────────── Windows ──────────────────────────────
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, x86_32]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载来源 chain.zip
+        run: |
+          curl.exe -L --fail -o chain.zip "https://github.com/$env:SOURCE_REPO/releases/download/$env:SOURCE_TAG/chain.zip"
+          Get-Item chain.zip | Select-Object Length
+
+      - name: 解压并定位工程
+        run: |
+          Expand-Archive -Path chain.zip -DestinationPath game -Force
+          $projFile = Get-ChildItem -Path game -Recurse -Filter "project.godot" | Select-Object -First 1
+          if (-not $projFile) { Write-Error "❌ 找不到 project.godot"; exit 1 }
+          $dir = $projFile.Directory.FullName
+          Remove-Item -Recurse -Force "$dir\.godot" -ErrorAction SilentlyContinue
+          echo "PROJECT_DIR=$dir" | Out-File $env:GITHUB_ENV -Append
+          Write-Host "工程目录: $dir"
+
+      - name: 压缩版处理（贴图有损 + 去切线/LOD/烘焙）
+        run: python "$env:GITHUB_WORKSPACE\tools\lite.py" "$env:PROJECT_DIR" $env:LITE_Q
+
+      - name: 写 Windows 导出预设（${{ matrix.arch }}）
+        run: |
+          cd $env:PROJECT_DIR
+          $CFG = "export_presets.cfg"
+          $ARCH = "${{ matrix.arch }}"
+          @'
+          [runnable_presets]
+          "Windows Desktop"="Windows Desktop"
+
+          [preset.0]
+          name="Windows Desktop"
+          platform="Windows Desktop"
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path=""
+          patches=PackedStringArray()
+          patch_delta_encoding=false
+          patch_delta_compression_level_zstd=19
+          patch_delta_min_reduction=0.1
+          patch_delta_include_filters="*"
+          patch_delta_exclude_filters=""
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          seed=0
+          encrypt_pck=false
+          encrypt_directory=false
+          script_export_mode=2
+
+          [preset.0.options]
+          custom_template/debug=""
+          custom_template/release=""
+          debug/export_console_wrapper=1
+          binary_format/embed_pck=false
+          texture_format/s3tc_bptc=false
+          texture_format/etc2_astc=true
+          shader_baker/enabled=false
+          binary_format/architecture="ARCH_PLACEHOLDER"
+          codesign/enable=false
+          application/modify_resources=true
+          application/product_name="chain-lite"
+          application/version="1.0"
+          application/windows_subsystem=0
+          application/icon="res://icon.png"
+          '@ | ForEach-Object { $_.Replace("ARCH_PLACEHOLDER", $ARCH) } | Set-Content $CFG -Encoding ascii
+          (Get-Content $CFG) | ForEach-Object { $_.TrimStart() } | Set-Content $CFG -Encoding ascii
+          Get-Content $CFG | Select-String "architecture|compress"
+
+      - name: 确保图标存在
+        run: |
+          cd $env:PROJECT_DIR
+          if (-not (Test-Path "icon.png")) {
+            python -c "from PIL import Image; Image.new('RGBA',(1024,1024),(30,144,255,255)).save('icon.png')"
+          }
+
+      - name: 安装 Godot 编辑器
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "godot-editor"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $url = "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}-stable/Godot_v${{ env.GODOT_VERSION }}-stable_win64.exe.zip"
+          $zip = Join-Path $dir "editor.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $console = Get-ChildItem $dir -Filter '*_console.exe' | Select-Object -First 1
+          if (-not $console) { Write-Error "❌ 未找到 console 版 exe"; exit 1 }
+          echo "GODOT_EXE=$($console.FullName)" | Out-File $env:GITHUB_ENV -Append
+
+      - name: 安装导出模板
+        run: |
+          $TPL = Join-Path $env:APPDATA "Godot\export_templates\${{ env.GODOT_VERSION }}.stable"
+          New-Item -ItemType Directory -Force -Path $TPL | Out-Null
+          $tpz = Join-Path $TPL "templates.tpz"
+          Invoke-WebRequest -Uri "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}-stable/Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz" -OutFile $tpz
+          Expand-Archive -Path $tpz -DestinationPath (Join-Path $TPL "tmp") -Force
+          Move-Item (Join-Path $TPL "tmp\templates\*") $TPL -Force
+          Remove-Item (Join-Path $TPL "tmp") -Recurse -Force
+          Remove-Item $tpz -Force
+          Get-ChildItem $TPL | Select-Object -ExpandProperty Name
+
+      - name: 导入并导出（${{ matrix.arch }}）
+        run: |
+          cd $env:PROJECT_DIR
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          & $env:GODOT_EXE --headless --path . --import
+          Write-Host "import exit=$LASTEXITCODE"
+          & $env:GODOT_EXE --headless --path . --export-release "Windows Desktop" build\chain-lite.exe
+          Write-Host "export exit=$LASTEXITCODE"
+          if (-not (Test-Path "build\chain-lite.exe")) { Write-Error "❌ 未生成 chain-lite.exe"; exit 1 }
+          $ARCH = "${{ matrix.arch }}"
+          Compress-Archive -Path build\* -DestinationPath "build\chain-lite-windows-$ARCH.zip" -Force
+          Get-Item "build\chain-lite-windows-$ARCH.zip" | Select-Object Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lite-windows-${{ matrix.arch }}
+          path: ${{ env.PROJECT_DIR }}\build\chain-lite-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  # ─────────────────────────────── Linux ───────────────────────────────
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载来源 chain.zip
+        run: |
+          curl -L --fail -o chain.zip "https://github.com/${SOURCE_REPO}/releases/download/${SOURCE_TAG}/chain.zip"
+
+      - name: 解压并定位工程
+        run: |
+          unzip -q chain.zip -d game/
+          P=$(find game -name "project.godot" -exec dirname {} \; | head -n 1)
+          [ -n "$P" ] || { echo "❌ 找不到 project.godot"; exit 1; }
+          rm -rf "$P/.godot"
+          echo "PROJECT_DIR=$P" >> $GITHUB_ENV
+          echo "工程目录: $P"
+
+      - name: 压缩版处理（贴图有损 + 去切线/LOD/烘焙）
+        run: python3 "$GITHUB_WORKSPACE/tools/lite.py" "$PROJECT_DIR" "$LITE_Q"
+
+      - name: 写 Linux 导出预设（${{ matrix.arch }}）
+        run: |
+          cd "$PROJECT_DIR"
+          cat > export_presets.cfg <<'EOF'
+          [runnable_presets]
+
+          "Linux/X11"="Linux/X11"
+
+          [preset.0]
+
+          name="Linux/X11"
+          platform="Linux/X11"
+          runnable=true
+          advanced_options=false
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path=""
+          patches=PackedStringArray()
+          patch_delta_encoding=false
+          patch_delta_compression_level_zstd=19
+          patch_delta_min_reduction=0.1
+          patch_delta_include_filters="*"
+          patch_delta_exclude_filters=""
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          seed=0
+          encrypt_pck=false
+          encrypt_directory=false
+          script_export_mode=2
+
+          [preset.0.options]
+
+          custom_template/debug=""
+          custom_template/release=""
+          debug/export_console_wrapper=1
+          binary_format/embed_pck=false
+          texture_format/s3tc_bptc=false
+          texture_format/etc2_astc=true
+          shader_baker/enabled=false
+          binary_format/architecture="__ARCH__"
+          EOF
+          sed -i "s|__ARCH__|${{ matrix.arch }}|" export_presets.cfg
+          sed -i 's/^[[:space:]]*//' export_presets.cfg
+          grep -E "architecture|platform" export_presets.cfg
+
+      - name: 确保图标存在
+        run: |
+          cd "$PROJECT_DIR"
+          [ -f icon.png ] || python3 -c "from PIL import Image; Image.new('RGBA',(1024,1024),(30,144,255,255)).save('icon.png')"
+
+      - uses: chickensoft-games/setup-godot@v2
+        with:
+          version: ${{ env.GODOT_VERSION }}
+          use-dotnet: false
+
+      - name: 安装导出模板
+        run: |
+          TPL_DIR="$HOME/.local/share/godot/export_templates/${{ env.GODOT_VERSION }}.stable"
+          mkdir -p "$TPL_DIR"
+          cd "$TPL_DIR"
+          curl -L -O "https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}-stable/Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz"
+          unzip -q Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz
+          mv templates/* .
+          rm -rf templates Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz
+          ls -la linux_* 2>/dev/null | head -5
+
+      - name: 导入并导出（${{ matrix.arch }}）
+        run: |
+          cd "$PROJECT_DIR"
+          mkdir -p build
+          ARCH="${{ matrix.arch }}"
+          godot --headless --path . --import
+          godot --headless --path . --export-release "Linux/X11" "build/chain-lite-linux-$ARCH"
+          test -f "build/chain-lite-linux-$ARCH"
+          chmod +x "build/chain-lite-linux-$ARCH"
+          tar -czf "build/chain-lite-linux-$ARCH.tar.gz" -C build "chain-lite-linux-$ARCH" $(cd build && ls chain-lite-linux-$ARCH.pck 2>/dev/null)
+          ls -lh build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lite-linux-${{ matrix.arch }}
+          path: ${{ env.PROJECT_DIR }}/build/chain-lite-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  # ────────────────────────────── 汇总发布 ──────────────────────────────
+  publish:
+    needs: [android, ios, windows, linux]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 列出产物
+        run: ls -lh dist
+
+      - name: 发布到本仓库 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          cd dist
+          for f in *; do echo "$f  $(du -h "$f" | cut -f1)"; done
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" * --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" * --repo "$GITHUB_REPOSITORY" \
+              --title "chain 压缩版 $RELEASE_TAG" \
+              --notes "source: $SOURCE_REPO@$SOURCE_TAG | lossy_quality=$LITE_Q | 贴图有损 + 去切线/LOD/光照烘焙"
+          fi
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
