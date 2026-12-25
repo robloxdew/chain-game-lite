@@ -376,6 +376,9 @@ jobs:
           Write-Host "工程目录: $dir"
 
       - name: 压缩版处理（贴图有损 + 去切线/LOD/烘焙）
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
         run: python "$env:GITHUB_WORKSPACE\tools\lite.py" "$env:PROJECT_DIR" $env:LITE_Q
 
       - name: 写 Windows 导出预设（${{ matrix.arch }}）
