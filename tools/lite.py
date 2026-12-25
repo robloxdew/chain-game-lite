@@ -14,6 +14,12 @@ import os
 import re
 import sys
 
+# Windows 控制台默认 cp1252，打印中文会 UnicodeEncodeError
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 
 def enable_etc2_astc():
     key = "textures/vram_compression/import_etc2_astc"
